@@ -95,7 +95,20 @@ std::string obsWindow(const std::wstring &title) {
         else if (c == '#') o += "#22";
         else o += c;
     }
-    return o + ":EyeToyCamWindow:EyeToyCam.exe";
+    // the exe's real file name, in case the download was saved as "EyeToyCam (1).exe"
+    wchar_t path[MAX_PATH] = {0};
+    GetModuleFileNameW(nullptr, path, MAX_PATH);
+    std::wstring exe = path;
+    size_t slash = exe.find_last_of(L"\\/");
+    if (slash != std::wstring::npos) exe = exe.substr(slash + 1);
+    if (exe.empty()) exe = L"EyeToyCam.exe";
+    std::string e;
+    for (char c : utf8(exe)) {
+        if (c == ':') e += "#3A";
+        else if (c == '#') e += "#22";
+        else e += c;
+    }
+    return o + ":EyeToyCamWindow:" + e;
 }
 
 std::string item(const std::string &name, const std::string &uuid, int id, bool fit) {

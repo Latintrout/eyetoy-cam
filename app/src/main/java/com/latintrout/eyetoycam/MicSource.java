@@ -33,6 +33,7 @@ final class MicSource {
 
     @SuppressWarnings("MissingPermission")
     void start(Context ctx) throws Exception {
+        WifiServer.micBusy = true;   // the Wi-Fi webcam lets go of the mic and gets our sound instead
         int minBuf = AudioRecord.getMinBufferSize(SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
         if (minBuf <= 0) throw new Exception("audio not available");
         audio = new AudioRecord(MediaRecorder.AudioSource.MIC, SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO,
@@ -74,6 +75,7 @@ final class MicSource {
             if (n <= 0) continue;
             long capturedNs = System.nanoTime() - n / 2 * 1_000_000_000L / SAMPLE_RATE;
             level = level(pcm, n);
+            WifiServer.feedPcm(pcm, n);
             for (Listener l : listeners) {
                 try { l.onPcm(pcm, n, capturedNs); } catch (Exception ignored) { }
             }
@@ -96,6 +98,7 @@ final class MicSource {
             audio.release();
             audio = null;
         }
+        WifiServer.micBusy = false;
     }
 
     private static float level(byte[] pcm, int n) {

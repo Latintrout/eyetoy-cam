@@ -48,6 +48,7 @@ const int MAX_CAMS = 4;
 const int WANT_FPS = 30;
 const int HOTKEY_PHOTO = 1;           // Ctrl+Alt+P, works while another app (OBS) is in front
 const DWORD STALL_MS = 5000;          // a working camera with no picture for this long is restarted
+const DWORD FIRST_PICTURE_MS = 12000; // a camera that started but never sent a picture is restarted after this
 
 HINSTANCE g_inst;
 HWND g_wnd, g_logWnd, g_logEdit, g_setWnd;
@@ -177,7 +178,8 @@ void managerLoop() {
                     Camera &c = **it;
                     // a camera that is still plugged in but stopped sending pictures is
                     // restarted the same way as one that was unplugged and plugged back in
-                    bool stall = !c.dead() && c.hadPicture() && c.msSincePicture() > STALL_MS;
+                    // (also one that opened but never showed a first picture)
+                    bool stall = !c.dead() && c.msSincePicture() > (c.hadPicture() ? STALL_MS : FIRST_PICTURE_MS);
                     if (c.dead() || stall) { gone.push_back(*it); stalled.push_back(stall); it = g_cams.erase(it); }
                     else ++it;
                 }
@@ -811,7 +813,9 @@ LRESULT CALLBACK settingsProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                                       S(c.height), h, (HMENU) (INT_PTR) c.id, g_inst, nullptr);
             SendMessageW(cw, WM_SETFONT, (WPARAM) g_font, TRUE);
             if (c.id == ID_S_BRIGHT || c.id == ID_S_CONTRAST) {
-                SendMessageW(cw, TBM_SETRANGE, TRUE, MAKELPARAM(-100, 100));
+                // TBM_SETRANGE packs the range into 16-bit halves; set the ends separately for -100
+                SendMessageW(cw, TBM_SETRANGEMIN, FALSE, -100);
+                SendMessageW(cw, TBM_SETRANGEMAX, TRUE, 100);
                 SendMessageW(cw, TBM_SETPAGESIZE, 0, 10);
             }
         }

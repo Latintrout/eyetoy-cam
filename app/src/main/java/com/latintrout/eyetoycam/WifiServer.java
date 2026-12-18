@@ -40,6 +40,8 @@ import java.util.concurrent.atomic.AtomicInteger;
  *   /cam, /camN the raw MJPEG stream (OBS Media source, VLC)
  *   /audio      the sound as a WAV stream (OBS Media source)
  *   /snapN.jpg  one picture
+ *   /obs.json   a ready-made OBS scene collection with this phone's address in it
+ *   /ping       "ok", used by /view to notice a dropped connection and reconnect
  */
 final class WifiServer {
     interface Cams {
@@ -271,6 +273,10 @@ final class WifiServer {
             if (q >= 0) path = path.substring(0, q);
             if (path.equals("/") || path.equals("/index.html")) {
                 sendText(out, "text/html; charset=utf-8", indexPage());
+            } else if (path.equals("/ping")) {
+                sendText(out, "text/plain", "ok");
+            } else if (path.equals("/obs.json")) {
+                sendObsScene(out, s);
             } else if (path.equals("/audio") || path.equals("/audio.wav")) {
                 streamAudio(out);
             } else if (path.startsWith("/view")) {
@@ -422,11 +428,69 @@ final class WifiServer {
 
     private String viewPage(int n) {
         String src = n == 0 ? "/cam" : "/cam" + n;
+        // The script reconnects by itself when the Wi-Fi drops or the phone app restarts:
+        // it asks /ping every 2 s and restarts the picture once the phone answers again.
         return "<!doctype html><html><head><meta charset=utf-8><title>EyeToy " + (n == 0 ? "" : n) + "</title>"
                 + "<meta name=viewport content='width=device-width,initial-scale=1'>"
                 + "<style>html,body{margin:0;height:100%;background:#000;overflow:hidden}"
                 + "img{width:100vw;height:100vh;object-fit:contain;display:block}</style></head>"
-                + "<body><img src='" + src + "' alt=''></body></html>";
+                + "<body><img id=v src='" + src + "' alt=''>"
+                + "<script>(function(){var img=document.getElementById('v'),lost=false;"
+                + "function restart(){img.src='" + src + "?t='+Date.now();}"
+                + "img.onerror=function(){lost=true;};"
+                + "setInterval(function(){var c=new AbortController(),t=setTimeout(function(){c.abort();},1500);"
+                + "fetch('/ping?t='+Date.now(),{cache:'no-store',signal:c.signal}).then(function(){clearTimeout(t);"
+                + "if(lost){lost=false;restart();}}).catch(function(){clearTimeout(t);lost=true;});},2000);"
+                + "})();</script></body></html>";
+    }
+
+    /** OBS scene collection: the picture (Browser source /view) and the sound (Media source /audio). */
+    private void sendObsScene(OutputStream out, Socket s) throws Exception {
+        // the address the PC used to reach us, so the file works even with several networks
+        String host = s.getLocalAddress() instanceof Inet4Address ? s.getLocalAddress().getHostAddress() : ipAddress();
+        String base = "http://" + host + ":" + port;
+        String scene = "EyeToy Cam (phone)", pic = "EyeToy picture (phone)", mic = "EyeToy sound (phone)";
+        String su = java.util.UUID.randomUUID().toString(), pu = java.util.UUID.randomUUID().toString(),
+                mu = java.util.UUID.randomUUID().toString();
+        String picSettings = "{\"url\":\"" + base + "/view\",\"width\":640,\"height\":480,\"fps\":30,"
+                + "\"reroute_audio\":false,\"restart_when_active\":false,\"shutdown\":false}";
+        String micSettings = "{\"is_local_file\":false,\"input\":\"" + base + "/audio\",\"buffering_mb\":0,"
+                + "\"reconnect_delay_sec\":2,\"restart_on_activate\":true,\"close_when_inactive\":false,"
+                + "\"clear_on_media_end\":false,\"hw_decode\":false}";
+        String items = obsItem(pic, pu, 1, true) + "," + obsItem(mic, mu, 2, false);
+        String json = "{\n\"name\":\"" + scene + "\",\n\"current_scene\":\"" + scene + "\",\n"
+                + "\"current_program_scene\":\"" + scene + "\",\n\"scene_order\":[{\"name\":\"" + scene + "\"}],\n"
+                + "\"sources\":[\n"
+                + obsSource("scene", scene, su, 0, "{\"custom_size\":false,\"id_counter\":2,\"items\":[" + items + "]}") + ",\n"
+                + obsSource("browser_source", pic, pu, 0, picSettings) + ",\n"
+                + obsSource("ffmpeg_source", mic, mu, 255, micSettings) + "\n],\n"
+                + "\"groups\":[],\n\"transitions\":[],\n\"current_transition\":\"Fade\",\n\"transition_duration\":300,\n"
+                + "\"quick_transitions\":[],\n\"saved_projectors\":[],\n\"preview_locked\":false,\n"
+                + "\"scaling_enabled\":false,\n\"modules\":{}\n}\n";
+        byte[] b = json.getBytes(StandardCharsets.UTF_8);
+        writeAscii(out, "HTTP/1.0 200 OK\r\nContent-Type: application/json\r\nContent-Length: " + b.length
+                + "\r\nContent-Disposition: attachment; filename=\"EyeToy Cam (phone).json\"\r\n"
+                + "Cache-Control: no-cache\r\nConnection: close\r\n\r\n");
+        out.write(b);
+        out.flush();
+        log.log("Wi-Fi webcam: OBS scene file downloaded (" + base + ").");
+    }
+
+    private static String obsItem(String name, String uuid, int id, boolean fit) {
+        return "{\"name\":\"" + name + "\",\"source_uuid\":\"" + uuid + "\",\"visible\":true,\"locked\":false,"
+                + "\"rot\":0.0,\"pos\":{\"x\":0.0,\"y\":0.0},\"scale\":{\"x\":1.0,\"y\":1.0},\"align\":5,"
+                + (fit ? "\"bounds_type\":2,\"bounds_align\":0,\"bounds\":{\"x\":1920.0,\"y\":1080.0},"
+                       : "\"bounds_type\":0,\"bounds_align\":0,\"bounds\":{\"x\":0.0,\"y\":0.0},")
+                + "\"crop_left\":0,\"crop_top\":0,\"crop_right\":0,\"crop_bottom\":0,\"id\":" + id
+                + ",\"group_item_backup\":false,\"scale_filter\":\"disable\",\"blend_method\":\"default\","
+                + "\"blend_type\":\"normal\",\"private_settings\":{}}";
+    }
+
+    private static String obsSource(String kind, String name, String uuid, int mixers, String settings) {
+        return "{\"id\":\"" + kind + "\",\"versioned_id\":\"" + kind + "\",\"name\":\"" + name + "\",\"uuid\":\""
+                + uuid + "\",\"enabled\":true,\"flags\":0,\"mixers\":" + mixers
+                + ",\"muted\":false,\"volume\":1.0,\"balance\":0.5,\"sync\":0,\"monitoring_type\":0,"
+                + "\"settings\":" + settings + ",\"private_settings\":{},\"hotkeys\":{},\"filters\":[]}";
     }
 
     private String indexPage() {
@@ -452,6 +516,9 @@ final class WifiServer {
         sb.append("</div><h1 style='margin-top:20px'>Sound</h1>");
         sb.append(sound ? "<audio controls preload=none src='/audio'></audio><p>OBS Media source: <code>/audio</code></p>"
                 : "<p>Sound is off on the phone (Settings &gt; Wi-Fi webcam).</p>");
+        sb.append("<h1 style='margin-top:20px'>OBS in one step</h1><p><a style='color:#7fd4ff' href='/obs.json' download>")
+                .append("Download the OBS scene</a>, then in OBS: Scene Collection &gt; Import, pick the file, ")
+                .append("and Scene Collection &gt; EyeToy Cam (phone). It has the picture and the sound already set up.</p>");
         sb.append("<p style='color:#8a97bd'>Put the phone's address in front of each path, e.g. ")
                 .append(esc(String.valueOf(baseUrl()))).append("/view1</p>");
         sb.append("<script>document.querySelectorAll('code').forEach(function(c){c.textContent=location.origin+c.textContent})</script>");

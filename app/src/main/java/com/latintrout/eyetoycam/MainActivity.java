@@ -17,6 +17,7 @@ import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Color;
 import android.hardware.usb.UsbDevice;
+import android.view.KeyEvent;
 import android.hardware.usb.UsbManager;
 import android.net.Uri;
 import android.os.Build;
@@ -86,6 +87,10 @@ public class MainActivity extends Activity {
     private volatile String cameraSerial = "";
 
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
+    /** Automatic restarts in a row per camera (USB name); cleared when a picture arrives. */
+    private final java.util.Map<String, Integer> restarts = new java.util.concurrent.ConcurrentHashMap<>();
+    private static final int MAX_RESTARTS = 3;
+    private static final long STALL_MS = 5000;
     private final Handler ui = new Handler(Looper.getMainLooper());
     private final StringBuilder logText = new StringBuilder();
 
@@ -176,6 +181,7 @@ public class MainActivity extends Activity {
         look.mirror = prefs.b("mirror", false);
         look.flip = prefs.b("flip", false);
         look.setBrightness(prefs.i("brightness", 0));
+        look.setContrast(prefs.i("contrast", 0));
         look.effect = Math.max(0, Math.min(Effects.NAMES.length - 1, prefs.i("effect", Effects.OFF)));
         look.zoom = Math.max(1f, Math.min(4f, prefs.i("zoom_pct", 100) / 100f));
         String lu = prefs.s("last_uri", "");
@@ -227,6 +233,11 @@ public class MainActivity extends Activity {
         log("Plug the EyeToy in with the adapter, then tap Connect.");
 
         handleIntent(getIntent());
+        if (prefs.b("wifi_auto", false)) ui.post(() -> {
+            log("Wi-Fi webcam turns on by itself (Settings > Wi-Fi webcam).");
+            setWifiOn(true);
+        });
+        if (!prefs.b("setup_checked", false)) ui.postDelayed(() -> setupCheck(true), 2500);
         worker.execute(() -> {
             int n = Recorder.recoverUnfinished(this, this::log);
             if (n > 0) ui.post(() -> Toast.makeText(this, n == 1 ? "Rescued 1 unfinished video."
@@ -861,6 +872,9 @@ public class MainActivity extends Activity {
         wf.addView(Ps2Ui.toggleRow(this, "Stream to a PC over Wi-Fi",
                 "Sends the camera picture to OBS or a web browser on the same Wi-Fi. You can also tap WI-FI at the bottom of the picture.",
                 wifi.isRunning(), this::setWifiOn));
+        wf.addView(Ps2Ui.toggleRow(this, "Turn on when the app opens",
+                "So OBS finds the phone again without a tap. The OBS scene file is on the page at the phone's address.",
+                prefs.b("wifi_auto", false), on -> prefs.putB("wifi_auto", on)));
         wf.addView(Ps2Ui.toggleRow(this, "Send sound", "The EyeToy's microphone, as a separate sound stream.",
                 prefs.b("wifi_sound", true), on -> {
                     prefs.putB("wifi_sound", on);
@@ -891,8 +905,12 @@ public class MainActivity extends Activity {
         // ---- picture ----
         LinearLayout pic = Ps2Ui.section(this, settingsList, "Picture");
         pic.addView(buildBrightnessRow());
+        pic.addView(buildContrastRow());
         pic.addView(Ps2Ui.toggleRow(this, "Mirror", "Flip left and right, like a selfie.", look.mirror, this::setMirror));
         pic.addView(Ps2Ui.toggleRow(this, "Flip upside down", null, look.flip, this::setFlip));
+        pic.addView(Ps2Ui.toggleRow(this, "Volume buttons take a photo",
+                "Also works with a Bluetooth selfie remote. A keyboard's Space or P key and the camera button always take one.",
+                prefs.b("vol_photo", false), on -> prefs.putB("vol_photo", on)));
 
         // ---- indicators ----
         LinearLayout ind = Ps2Ui.section(this, settingsList, "Recording lights");
@@ -949,6 +967,15 @@ public class MainActivity extends Activity {
         LinearLayout.LayoutParams dl = new LinearLayout.LayoutParams(MATCH, WRAP);
         dl.topMargin = dp(10);
         info.addView(disc, dl);
+        TextView chk = Ps2Ui.text(this, "RUN SETUP CHECK", 13, Ps2Ui.WHITE, true);
+        chk.setLetterSpacing(0.1f);
+        chk.setGravity(Gravity.CENTER);
+        chk.setPadding(0, dp(11), 0, dp(11));
+        chk.setBackground(Ps2Ui.panel(this, Ps2Ui.IDLE, Ps2Ui.EDGE, 8));
+        chk.setOnClickListener(v -> setupCheck(false));
+        LinearLayout.LayoutParams cl = new LinearLayout.LayoutParams(MATCH, WRAP);
+        cl.topMargin = dp(10);
+        info.addView(chk, cl);
     }
 
     private View buildBrightnessRow() {
@@ -977,6 +1004,40 @@ public class MainActivity extends Activity {
         });
         box.addView(sb, new LinearLayout.LayoutParams(MATCH, WRAP));
         return box;
+    }
+
+    private View buildContrastRow() {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(0, dp(8), 0, dp(8));
+        final TextView title = Ps2Ui.text(this, "", 15, Ps2Ui.WHITE, false);
+        box.addView(title);
+        box.addView(Ps2Ui.text(this, "Middle is normal. Like the brightness boost, it's done on the phone only.",
+                12, Ps2Ui.DIM, false));
+        SeekBar sb = new SeekBar(this);
+        sb.setMax(100);
+        sb.setProgress(look.contrast() + 50);
+        sb.setProgressTintList(ColorStateList.valueOf(Ps2Ui.CYAN));
+        sb.setThumbTintList(ColorStateList.valueOf(Ps2Ui.WHITE));
+        title.setText(contrastTitle(look.contrast()));
+        sb.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(SeekBar s, int p, boolean fromUser) {
+                int c = p - 50;
+                if (Math.abs(c) <= 2) c = 0;   // easy to find "normal" again
+                look.setContrast(c);
+                prefs.putI("contrast", c);
+                title.setText(contrastTitle(c));
+                applyLookToPreview();
+            }
+            @Override public void onStartTrackingTouch(SeekBar s) { }
+            @Override public void onStopTrackingTouch(SeekBar s) { }
+        });
+        box.addView(sb, new LinearLayout.LayoutParams(MATCH, WRAP));
+        return box;
+    }
+
+    private static String contrastTitle(int c) {
+        return "Contrast: " + (c == 0 ? "normal" : (c > 0 ? "+" : "") + c * 2 + "%");
     }
 
     private String cameraInfo() {
@@ -1629,7 +1690,7 @@ public class MainActivity extends Activity {
 
     /** One per camera. Every camera feeds its own picture and, when set, its own video; the main one also sees waves and drives the combined video. */
     private void frameLoop(Cam c) {
-        long lastStatus = 0, started = System.currentTimeMillis();
+        long lastStatus = 0, started = System.currentTimeMillis(), lastPictureAt = 0;
         int lastShown = 0;
         boolean warnedNoData = false;
         String tag = "Cam " + c.number() + ": ";
@@ -1650,11 +1711,13 @@ public class MainActivity extends Activity {
                     }
                 }
                 if (bmp != null) {
+                    lastPictureAt = now;
                     c.framesShown++;
                     c.lastJpeg = used;
                     c.lastBmp = bmp;
                     if (!c.live) {
                         c.live = true;
+                        if (restarts.remove(c.devName) != null) log(tag + "Picture is back.");
                         log((camList().size() > 1 ? tag : "") + "First picture received! " + bmp.getWidth() + "x" + bmp.getHeight()
                                 + (used != f ? " (needed Huffman tables added)" : ""));
                         ui.post(() -> {
@@ -1721,12 +1784,44 @@ public class MainActivity extends Activity {
                     log("Open the Log tab, tap Copy log and send it to Claude.");
                 }
                 if (!IsoStream.nativeIsRunning(c.slot)) {
-                    log(tag + "USB stream stopped by itself (errno " + s[9] + ").");
-                    worker.execute(() -> stopCam(c));
+                    restartCam(c, tag + "USB stream stopped by itself (errno " + s[9] + ").");
+                    break;
+                }
+                if (lastPictureAt > 0 && now - lastPictureAt > STALL_MS) {
+                    restartCam(c, tag + "No picture for 5 seconds although the camera is still plugged in.");
                     break;
                 }
             }
         }
+    }
+
+    /**
+     * Stops a camera that stopped sending and, if it's still plugged in, starts it again
+     * a moment later (up to MAX_RESTARTS times in a row). Unplugged cameras come back
+     * through the USB "attached" message when they're plugged in again.
+     */
+    private void restartCam(Cam c, String why) {
+        log(why);
+        final UsbDevice d = c.dev;
+        final String name = c.devName;
+        worker.execute(() -> {
+            stopCam(c);
+            int n = restarts.merge(name, 1, Integer::sum);
+            if (n > MAX_RESTARTS) {
+                restarts.remove(name);
+                log("Gave up restarting the camera after " + MAX_RESTARTS + " tries. Unplug it and plug it back in.");
+                return;
+            }
+            ui.postDelayed(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                worker.execute(() -> {
+                    if (findCam(name) != null || !usb.getDeviceList().containsKey(name) || !usb.hasPermission(d)) return;
+                    if (!pending.add(name)) return;
+                    log("Restarting the camera (try " + n + " of " + MAX_RESTARTS + ")...");
+                    openAndStart(d);
+                });
+            }, 1500);
+        });
     }
 
     private void statusTick(int fps, long[] s) {
@@ -2324,6 +2419,72 @@ public class MainActivity extends Activity {
         }
     }
 
+    // ------------------------------------------------------------------ photo hotkeys
+
+    @Override
+    public boolean onKeyDown(int keyCode, KeyEvent event) {
+        boolean vol = keyCode == KeyEvent.KEYCODE_VOLUME_UP || keyCode == KeyEvent.KEYCODE_VOLUME_DOWN;
+        boolean photoKey = keyCode == KeyEvent.KEYCODE_CAMERA || keyCode == KeyEvent.KEYCODE_SPACE
+                || keyCode == KeyEvent.KEYCODE_P || (vol && streaming && prefs.b("vol_photo", false));
+        if (!photoKey) return super.onKeyDown(keyCode, event);
+        if (event.getRepeatCount() == 0) hotkeyPhoto();
+        return true;
+    }
+
+    @Override
+    public boolean onKeyUp(int keyCode, KeyEvent event) {
+        boolean vol = keyCode == KeyEvent.KEYCODE_VOLUME_UP || keyCode == KeyEvent.KEYCODE_VOLUME_DOWN;
+        if (vol && streaming && prefs.b("vol_photo", false)) return true;   // no volume change or beep
+        return super.onKeyUp(keyCode, event);
+    }
+
+    /** A still photo right now, in any mode (also while recording a video). UI thread. */
+    private void hotkeyPhoto() {
+        if (!streaming) {
+            Toast.makeText(this, "Connect the camera first.", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (saveOverlay.isShowing()) return;
+        log("Photo (hotkey).");
+        worker.execute(this::takePhoto);
+    }
+
+    // ------------------------------------------------------------------ setup check
+
+    /** Says whether the phone can use USB cameras and whether an EyeToy is plugged in. UI thread. */
+    private void setupCheck(boolean firstRun) {
+        if (isFinishing() || isDestroyed()) return;
+        prefs.putB("setup_checked", true);
+        String title, msg;
+        boolean usbHost = getPackageManager().hasSystemFeature(PackageManager.FEATURE_USB_HOST);
+        java.util.List<UsbDevice> found = findEyeToys(false);
+        if (streaming) {
+            log("Setup check: camera working.");
+            if (!firstRun) Toast.makeText(this, "Setup check passed: the EyeToy is working.", Toast.LENGTH_SHORT).show();
+            return;
+        } else if (!usbHost) {
+            title = "This phone can't use USB cameras";
+            msg = "Android says this phone has no USB host (OTG) support, which the EyeToy needs. "
+                    + "Some phones have an OTG switch in Settings; turn it on and try again.";
+        } else if (found.isEmpty()) {
+            title = "No EyeToy found";
+            msg = "Plug the EyeToy into the phone with a USB OTG adapter (USB-C or micro-USB to USB-A).\n\n"
+                    + "\u2022 It must be the PS2 EyeToy (USB ID 054c:0155).\n"
+                    + "\u2022 Some phones need \"OTG\" switched on in Settings.\n"
+                    + "\u2022 When Android asks, allow EyeToy Cam to use the camera.\n\n"
+                    + "The app picks the camera up by itself when it's plugged in.";
+        } else if (!usb.hasPermission(found.get(0))) {
+            title = "EyeToy found";
+            msg = "The EyeToy is plugged in. Tap Connect and choose Allow so the app can use it.";
+        } else {
+            title = "EyeToy found";
+            msg = "The EyeToy is plugged in and allowed. Tap Connect to start the picture.";
+        }
+        log("Setup check: " + title + ".");
+        new android.app.AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                .setTitle(title).setMessage(msg).setPositiveButton("OK", null).show();
+    }
+
     // ------------------------------------------------------------------ Wi-Fi webcam
 
     /** Turns the Wi-Fi webcam on or off. UI thread. */
@@ -2422,6 +2583,8 @@ public class MainActivity extends Activity {
         }
         sb.append("\nOBS sound: Sources + > Media Source. Untick Local File, Input ").append(base)
                 .append("/audio, set Network Buffering to 0 MB.\n\n");
+        sb.append("Or skip the setup: download ").append(base).append("/obs.json on the PC, then in OBS choose "
+                + "Scene Collection > Import, pick that file, and Scene Collection > EyeToy Cam (phone).\n\n");
         sb.append("The picture is the camera's own, so Mirror, Flip, Zoom and FX aren't applied to it. Keep the app open on the Camera tab while streaming.");
         return sb.toString();
     }

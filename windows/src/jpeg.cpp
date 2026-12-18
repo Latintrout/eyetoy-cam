@@ -142,4 +142,55 @@ bool decode(IWICImagingFactory *f, const std::vector<uint8_t> &j,
     return ok;
 }
 
+bool encode(IWICImagingFactory *f, const std::vector<uint8_t> &pixels, int w, int h,
+            float quality, std::vector<uint8_t> &out) {
+    if (!f || w <= 0 || h <= 0 || pixels.size() < (size_t) w * h * 4) return false;
+    IStream *mem = nullptr;
+    IWICBitmapEncoder *enc = nullptr;
+    IWICBitmapFrameEncode *fr = nullptr;
+    IPropertyBag2 *props = nullptr;
+    bool ok = false;
+    do {
+        if (FAILED(CreateStreamOnHGlobal(nullptr, TRUE, &mem))) break;
+        if (FAILED(f->CreateEncoder(GUID_ContainerFormatJpeg, nullptr, &enc))) break;
+        if (FAILED(enc->Initialize(mem, WICBitmapEncoderNoCache))) break;
+        if (FAILED(enc->CreateNewFrame(&fr, &props))) break;
+        if (props) {
+            PROPBAG2 opt = {};
+            opt.pstrName = (LPOLESTR) L"ImageQuality";
+            VARIANT v = {};
+            v.vt = VT_R4;
+            v.fltVal = quality;
+            props->Write(1, &opt, &v);
+        }
+        if (FAILED(fr->Initialize(props))) break;
+        if (FAILED(fr->SetSize((UINT) w, (UINT) h))) break;
+        WICPixelFormatGUID fmt = GUID_WICPixelFormat24bppBGR;
+        if (FAILED(fr->SetPixelFormat(&fmt))) break;
+        // JPEG has no alpha, so hand WIC 24-bit rows
+        std::vector<uint8_t> rgb((size_t) w * h * 3);
+        for (size_t i = 0, n = (size_t) w * h; i < n; i++) {
+            rgb[i * 3] = pixels[i * 4];
+            rgb[i * 3 + 1] = pixels[i * 4 + 1];
+            rgb[i * 3 + 2] = pixels[i * 4 + 2];
+        }
+        if (FAILED(fr->WritePixels((UINT) h, (UINT) w * 3, (UINT) rgb.size(), rgb.data()))) break;
+        if (FAILED(fr->Commit()) || FAILED(enc->Commit())) break;
+        HGLOBAL hg = nullptr;
+        if (FAILED(GetHGlobalFromStream(mem, &hg))) break;
+        STATSTG st = {};
+        if (FAILED(mem->Stat(&st, STATFLAG_NONAME))) break;
+        void *p = GlobalLock(hg);
+        if (!p) break;
+        out.assign((uint8_t *) p, (uint8_t *) p + (size_t) st.cbSize.QuadPart);
+        GlobalUnlock(hg);
+        ok = !out.empty();
+    } while (false);
+    release(props);
+    release(fr);
+    release(enc);
+    release(mem);
+    return ok;
+}
+
 } // namespace jpeg

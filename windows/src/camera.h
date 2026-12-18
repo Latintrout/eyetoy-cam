@@ -36,6 +36,9 @@ public:
 
     // True once the camera stopped sending (unplugged or USB error).
     bool dead() const { return dead_; }
+    // Milliseconds since the last decoded picture (or since open() if none yet).
+    uint32_t msSincePicture() const { return GetTickCountMs() - lastPictureTick_; }
+    bool hadPicture() const { return hadPicture_; }
 
     // Copies the newest decoded picture. Returns false if there isn't one yet.
     bool copyPicture(std::vector<uint8_t> &px, int &w, int &h, uint64_t &serial);
@@ -97,6 +100,11 @@ private:
     uint64_t serial_ = 0;
     std::vector<uint8_t> lastJpeg_;
     bool needFix_ = false;
+
+    // stall watchdog (see msSincePicture)
+    static uint32_t GetTickCountMs();
+    std::atomic<uint32_t> lastPictureTick_{0};
+    std::atomic<bool> hadPicture_{false};
 
     // statistics
     std::atomic<long> stXfers_{0}, stPkts_{0}, stPktErr_{0}, stBytes_{0}, stFrames_{0},

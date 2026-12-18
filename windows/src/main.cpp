@@ -3,12 +3,16 @@
 // ("Window Capture"); a virtual camera comes in a later build.
 #include "camera.h"
 #include "driver_setup.h"
+#include "jpeg.h"
+#include "obs_scene.h"
+#include "settings.h"
 #include <libusb.h>
 #include <windows.h>
 #include <windowsx.h>
 #include <commctrl.h>
 #include <shellapi.h>
 #include <shlobj.h>
+#include <wincodec.h>
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -34,18 +38,28 @@ const UINT WM_APP_PICTURE = WM_APP + 2;
 const UINT WM_APP_STATE = WM_APP + 3;
 const UINT WM_APP_DRIVER_DONE = WM_APP + 4;
 const UINT WM_APP_OFFER_DRIVER = WM_APP + 5;
+const UINT WM_APP_SETUP_CHECK = WM_APP + 6;
 
-enum { ID_PHOTO = 101, ID_FOLDER, ID_MIRROR, ID_CLEAN, ID_DRIVER, ID_LOG, ID_COPYLOG = 201, ID_LOGEDIT };
+enum { ID_PHOTO = 101, ID_FOLDER, ID_MIRROR, ID_CLEAN, ID_SETTINGS, ID_DRIVER, ID_LOG, ID_COPYLOG = 201, ID_LOGEDIT };
+enum { ID_S_BRIGHT = 301, ID_S_CONTRAST, ID_S_BRIGHT_LBL, ID_S_CONTRAST_LBL, ID_S_MIRROR, ID_S_FLIP, ID_S_RESET,
+       ID_S_BACKGROUND, ID_S_OBS, ID_S_CHECK };
+const int NUM_BTNS = 7;
 const int MAX_CAMS = 4;
 const int WANT_FPS = 30;
+const int HOTKEY_PHOTO = 1;           // Ctrl+Alt+P, works while another app (OBS) is in front
+const DWORD STALL_MS = 5000;          // a working camera with no picture for this long is restarted
 
 HINSTANCE g_inst;
-HWND g_wnd, g_logWnd, g_logEdit;
-HWND g_btn[6];
+HWND g_wnd, g_logWnd, g_logEdit, g_setWnd;
+HWND g_btn[NUM_BTNS];
 HFONT g_font, g_bigFont;
 int g_dpi = 96;
 
+Settings g_set;                // remembered between launches
 bool g_mirror = false, g_clean = false;
+uint8_t g_levels[256];         // brightness/contrast table, built from g_set
+bool g_hotkey = false;
+IWICImagingFactory *g_wic = nullptr;   // UI thread, for saving adjusted photos
 std::wstring g_flash;          // short message in the status line
 DWORD g_flashUntil = 0;
 DWORD g_shutterUntil = 0;
@@ -69,6 +83,7 @@ std::mutex g_stateMx;
 std::wstring g_state = L"Looking for EyeToy cameras...";
 bool g_needDriver = false;
 bool g_offeredDriver = false;
+std::atomic<bool> g_checkNow{false};   // run the setup check after the next scan
 
 struct Tile { std::vector<uint8_t> px; int w = 0, h = 0; uint64_t serial = 0; };
 std::map<std::string, Tile> g_tiles;  // UI thread only
@@ -155,18 +170,26 @@ void managerLoop() {
         // 1. forget cameras that stopped (unplugged)
         {
             std::vector<std::shared_ptr<Camera>> gone;
+            std::vector<bool> stalled;
             {
                 std::lock_guard<std::mutex> g(g_camMx);
                 for (auto it = g_cams.begin(); it != g_cams.end();) {
-                    if ((*it)->dead()) { gone.push_back(*it); it = g_cams.erase(it); }
+                    Camera &c = **it;
+                    // a camera that is still plugged in but stopped sending pictures is
+                    // restarted the same way as one that was unplugged and plugged back in
+                    bool stall = !c.dead() && c.hadPicture() && c.msSincePicture() > STALL_MS;
+                    if (c.dead() || stall) { gone.push_back(*it); stalled.push_back(stall); it = g_cams.erase(it); }
                     else ++it;
                 }
             }
-            for (auto &c : gone) {
-                logA(c->label() + ": stopped (unplugged?). Final " + c->stats());
+            for (size_t i = 0; i < gone.size(); i++) {
+                auto &c = gone[i];
+                if (stalled[i]) logA(c->label() + ": no picture for a few seconds, restarting it. " + c->stats());
+                else logA(c->label() + ": stopped (unplugged?). It will start again by itself when it's back. Final " + c->stats());
                 c->close();
-                retryAfter[c->key()] = GetTickCount() + 1500;
+                retryAfter[c->key()] = GetTickCount() + (stalled[i] ? 500 : 1500);
             }
+            if (!gone.empty()) PostMessageW(g_wnd, WM_APP_STATE, 0, 0);
         }
 
         // 2. look for EyeToys that aren't running yet
@@ -205,6 +228,7 @@ void managerLoop() {
             Camera::OpenResult r = cam->open(list[i], WANT_FPS);
             if (r == Camera::OPEN_OK) {
                 logA(cam->label() + ": running (sensor " + cam->sensorName() + ").");
+                if (!firstScan) PostMessageW(g_wnd, WM_APP_STATE, 1, 0);   // "camera back" note
                 std::lock_guard<std::mutex> g(g_camMx);
                 g_cams.push_back(cam);
                 std::sort(g_cams.begin(), g_cams.end(),
@@ -231,6 +255,7 @@ void managerLoop() {
                      (p.service.empty() ? L"none" : p.service) +
                      (p.problem ? L", problem code " + std::to_wstring(p.problem) : L""));
         }
+        bool wasFirst = firstScan;
         firstScan = false;
 
         size_t running = camsSnapshot().size();
@@ -250,6 +275,11 @@ void managerLoop() {
         if (noDriver && !g_offeredDriver && !g_driverBusy) {
             g_offeredDriver = true;
             PostMessageW(g_wnd, WM_APP_OFFER_DRIVER, 0, 0);
+        }
+        // setup check: once on the very first launch, and whenever asked from Settings
+        if ((wasFirst && !g_set.setupChecked) || g_checkNow.exchange(false)) {
+            int result = running > 0 ? 0 : noDriver ? 2 : (seen == 0 && parts.empty()) ? 1 : 3;
+            PostMessageW(g_wnd, WM_APP_SETUP_CHECK, (WPARAM) result, 0);
         }
 
         for (int i = 0; i < 15 && g_run && !g_rescanNow; i++) Sleep(100);
@@ -281,9 +311,36 @@ void takePhoto() {
              t.wMinute, t.wSecond);
     std::wstring dir = photosFolder();
     int saved = 0;
+    bool adjust = g_set.pictureAdjusted() || g_set.flip;
+    if (adjust && !g_wic)
+        CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&g_wic));
     for (auto &c : cams) {
         std::vector<uint8_t> j = c->lastJpeg();
         if (j.empty()) continue;
+        if (adjust) {
+            // brightness, contrast and upside-down go into the photo too (mirror stays on screen only)
+            std::vector<uint8_t> px, out, fixed;
+            int w = 0, h = 0;
+            bool ok = jpeg::decode(g_wic, j, px, w, h);
+            if (!ok && jpeg::looksLikeJpeg(j)) {
+                fixed = jpeg::addHuffmanTables(j);
+                ok = jpeg::decode(g_wic, fixed, px, w, h);
+            }
+            if (ok) {
+                if (g_set.pictureAdjusted())
+                    for (size_t i = 0; i < px.size(); i += 4) {
+                        px[i] = g_levels[px[i]];
+                        px[i + 1] = g_levels[px[i + 1]];
+                        px[i + 2] = g_levels[px[i + 2]];
+                    }
+                if (g_set.flip)
+                    for (int y = 0; y < h / 2; y++)
+                        std::swap_ranges(px.begin() + (size_t) y * w * 4, px.begin() + (size_t) (y + 1) * w * 4,
+                                         px.begin() + (size_t) (h - 1 - y) * w * 4);
+                if (jpeg::encode(g_wic, px, w, h, 0.95f, out)) j.swap(out);
+                else logA(c->label() + ": couldn't apply the picture settings to the photo, saving it as the camera sent it.");
+            }
+        }
         std::wstring name = dir + L"\\" + stamp + (cams.size() > 1 ? L"_cam" + std::to_wstring(c->number()) : L"") + L".jpg";
         HANDLE f = CreateFileW(name.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (f == INVALID_HANDLE_VALUE) { logW(L"Couldn't save " + name); continue; }
@@ -306,7 +363,7 @@ void setClean(bool on);
 
 void runDriverSetup() {
     if (g_driverBusy.exchange(true)) return;
-    EnableWindow(g_btn[4], FALSE);
+    EnableWindow(g_btn[5], FALSE);
     flash(L"Setting up the driver... Windows will ask for permission.");
     logA("Starting driver setup (Windows will ask for permission)...");
     std::thread([] {
@@ -436,18 +493,30 @@ void paint(HWND hwnd) {
         RECT r = tiles[i];
         int tw = r.right - r.left, th = r.bottom - r.top;
         if (!t.px.empty() && t.w > 0) {
+            const std::vector<uint8_t> *src = &t.px;
+            static std::vector<uint8_t> adjusted;
+            if (g_set.pictureAdjusted()) {
+                adjusted.resize(t.px.size());
+                for (size_t k = 0; k < t.px.size(); k += 4) {
+                    adjusted[k] = g_levels[t.px[k]];
+                    adjusted[k + 1] = g_levels[t.px[k + 1]];
+                    adjusted[k + 2] = g_levels[t.px[k + 2]];
+                    adjusted[k + 3] = 0;
+                }
+                src = &adjusted;
+            }
             BITMAPINFO bi = {};
             bi.bmiHeader.biSize = sizeof bi.bmiHeader;
             bi.bmiHeader.biWidth = t.w;
-            bi.bmiHeader.biHeight = -t.h;   // top-down
+            bi.bmiHeader.biHeight = g_set.flip ? t.h : -t.h;   // top-down; bottom-up shows it upside down
             bi.bmiHeader.biPlanes = 1;
             bi.bmiHeader.biBitCount = 32;
             bi.bmiHeader.biCompression = BI_RGB;
             if (g_mirror)
-                StretchDIBits(dc, r.right - 1, r.top, -tw, th, 0, 0, t.w, t.h, t.px.data(), &bi,
+                StretchDIBits(dc, r.right - 1, r.top, -tw, th, 0, 0, t.w, t.h, src->data(), &bi,
                               DIB_RGB_COLORS, SRCCOPY);
             else
-                StretchDIBits(dc, r.left, r.top, tw, th, 0, 0, t.w, t.h, t.px.data(), &bi,
+                StretchDIBits(dc, r.left, r.top, tw, th, 0, 0, t.w, t.h, src->data(), &bi,
                               DIB_RGB_COLORS, SRCCOPY);
         } else {
             HBRUSH b = CreateSolidBrush(PANEL);
@@ -503,7 +572,8 @@ void paint(HWND hwnd) {
         std::wstring msg = GetTickCount() < g_flashUntil ? g_flash : state;
         drawText(dc, msg, sr, (GetTickCount() >= g_flashUntil && needDriver) ? WARN : DIM,
                  DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-        drawText(dc, L"Space photo \x00b7 M mirror \x00b7 C clean view", sr, DIM,
+        drawText(dc, std::wstring(g_hotkey ? L"Space or Ctrl+Alt+P photo" : L"Space photo") +
+                         L" \x00b7 M mirror \x00b7 C clean view", sr, DIM,
                  DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
     }
 
@@ -527,13 +597,13 @@ void makeFonts() {
 
 void layoutButtons() {
     int x = S(8), y = S(7), h = S(30);
-    const int widths[6] = {100, 112, 76, 92, 110, 56};
-    for (int i = 0; i < 6; i++) {
+    const int widths[NUM_BTNS] = {100, 112, 76, 92, 80, 110, 56};
+    for (int i = 0; i < NUM_BTNS; i++) {
         int w = S(widths[i]);
-        if (i == 4) {   // keep "Set up driver" and "Log" on the right
+        if (i == 5) {   // keep "Set up driver" and "Log" on the right
             RECT cr;
             GetClientRect(g_wnd, &cr);
-            int right = cr.right - S(8) - S(widths[5]) - S(6);
+            int right = cr.right - S(8) - S(widths[6]) - S(6);
             x = std::max(x, right - w);
         }
         MoveWindow(g_btn[i], x, y, w, h, TRUE);
@@ -615,16 +685,204 @@ LRESULT CALLBACK logProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     return DefWindowProcW(h, m, w, l);
 }
 
+// ---------------------------------------------------------------------------
+// Settings window: picture adjustments, OBS extras, setup check
+// ---------------------------------------------------------------------------
+
+void syncSettingsWindow();
+
+void applySettings() {
+    buildLevels(g_set, g_levels);
+    g_set.save();
+    InvalidateRect(g_wnd, nullptr, FALSE);
+}
+
+void setMirror(bool on) {
+    g_mirror = g_set.mirror = on;
+    applySettings();
+    syncSettingsWindow();
+    flash(on ? L"Mirror on" : L"Mirror off");
+}
+
+void setFlip(bool on) {
+    g_set.flip = on;
+    applySettings();
+    syncSettingsWindow();
+    flash(on ? L"Upside down on (photos too)" : L"Upside down off");
+}
+
+std::wstring signedText(const wchar_t *name, int v) {
+    return std::wstring(name) + L": " + (v > 0 ? L"+" : L"") + std::to_wstring(v) + (v == 0 ? L" (normal)" : L"");
+}
+
+void syncSettingsWindow() {
+    if (!g_setWnd) return;
+    SendDlgItemMessageW(g_setWnd, ID_S_BRIGHT, TBM_SETPOS, TRUE, g_set.brightness);
+    SendDlgItemMessageW(g_setWnd, ID_S_CONTRAST, TBM_SETPOS, TRUE, g_set.contrast);
+    SetDlgItemTextW(g_setWnd, ID_S_BRIGHT_LBL, signedText(L"Brightness", g_set.brightness).c_str());
+    SetDlgItemTextW(g_setWnd, ID_S_CONTRAST_LBL, signedText(L"Contrast", g_set.contrast).c_str());
+    CheckDlgButton(g_setWnd, ID_S_MIRROR, g_set.mirror ? BST_CHECKED : BST_UNCHECKED);
+    CheckDlgButton(g_setWnd, ID_S_FLIP, g_set.flip ? BST_CHECKED : BST_UNCHECKED);
+    CheckDlgButton(g_setWnd, ID_S_BACKGROUND, g_set.background ? BST_CHECKED : BST_UNCHECKED);
+}
+
+void makeObsScene() {
+    wchar_t title[256] = {0};
+    GetWindowTextW(g_wnd, title, 256);
+    obs_scene::Result r = obs_scene::write(title, logW);
+    if (!r.ok) {
+        MessageBoxW(g_setWnd ? g_setWnd : g_wnd, L"Couldn't save the OBS scene. Click Log, then Copy log, and send it to Claude.",
+                    L"EyeToy Cam", MB_OK | MB_ICONWARNING);
+        return;
+    }
+    std::wstring msg = r.inObsFolder
+        ? L"Added a scene collection called \"EyeToy Cam\" to OBS.\n\nIf OBS is open, close it and open it again. "
+          L"Then choose Scene Collection > EyeToy Cam. It has the EyeToy picture (this window) and the microphone.\n\n"
+        : L"Saved an OBS scene to:\n" + r.path + L"\n\nIn OBS choose Scene Collection > Import, pick that file, "
+          L"then Scene Collection > EyeToy Cam.\n\n";
+    msg += r.foundMic ? L"Microphone: " + r.micName + L"."
+                      : L"The EyeToy microphone wasn't found by name, so the scene uses your default microphone. "
+                        L"To change it, double-click \"EyeToy microphone\" in OBS and pick the EyeToy.";
+    msg += L"\n\nKeep EyeToy Cam open (it can sit behind other windows). Clean view hides the buttons in OBS.";
+    MessageBoxW(g_setWnd ? g_setWnd : g_wnd, msg.c_str(), L"EyeToy Cam: OBS scene", MB_OK | MB_ICONINFORMATION);
+}
+
+// result: 0 camera running, 1 no EyeToy found, 2 driver missing, 3 found but not started
+void showSetupCheck(int result) {
+    bool first = !g_set.setupChecked;
+    g_set.setupChecked = true;
+    g_set.save();
+    if (result == 0) {
+        logA("Setup check: camera and driver OK.");
+        flash(L"Setup check: the EyeToy and its driver are working.");
+        if (!first) MessageBoxW(g_setWnd ? g_setWnd : g_wnd, L"Setup check passed: the EyeToy is found, its driver works and the picture is running.",
+                                L"EyeToy Cam: setup check", MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+    if (result == 2) {
+        logA("Setup check: the EyeToy is plugged in but its video driver isn't set up.");
+        if (first) return;   // the driver offer is already on screen
+        MessageBoxW(g_setWnd ? g_setWnd : g_wnd,
+                    L"Setup check: the EyeToy is plugged in, but Windows has no driver for its video yet.\n\n"
+                    L"Click \"Set up driver\" in the main window (Windows asks for permission once).",
+                    L"EyeToy Cam: setup check", MB_OK | MB_ICONWARNING);
+        return;
+    }
+    if (result == 1) {
+        logA("Setup check: no EyeToy found on any USB port.");
+        MessageBoxW(g_setWnd ? g_setWnd : g_wnd,
+                    L"Setup check: no EyeToy camera was found.\n\n"
+                    L"\x2022 Plug it into a USB port on the PC itself (front or back), not a keyboard or monitor port.\n"
+                    L"\x2022 It must be the PS2 EyeToy (USB ID 054c:0155). The PS3 Eye is a different camera.\n"
+                    L"\x2022 Its light may stay off until the app starts it; that's normal.\n\n"
+                    L"You can leave this window open: the picture appears by itself once the camera is plugged in.",
+                    L"EyeToy Cam: setup check", MB_OK | MB_ICONWARNING);
+        return;
+    }
+    logA("Setup check: the EyeToy is found but hasn't started yet.");
+    MessageBoxW(g_setWnd ? g_setWnd : g_wnd,
+                L"Setup check: the EyeToy and its driver are found, but the picture hasn't started yet.\n\n"
+                L"Unplug the EyeToy, wait 3 seconds and plug it back in. If that doesn't help, click Log, then Copy log, "
+                L"and send it to Claude.",
+                L"EyeToy Cam: setup check", MB_OK | MB_ICONWARNING);
+}
+
+LRESULT CALLBACK settingsProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    switch (m) {
+    case WM_CREATE: {
+        struct Ctl { const wchar_t *cls, *text; DWORD style; int id, y, height; };
+        const Ctl ctls[] = {
+            {L"STATIC", L"", 0, ID_S_BRIGHT_LBL, 12, 20},
+            {TRACKBAR_CLASSW, L"", TBS_HORZ | TBS_NOTICKS | WS_TABSTOP, ID_S_BRIGHT, 34, 30},
+            {L"STATIC", L"", 0, ID_S_CONTRAST_LBL, 72, 20},
+            {TRACKBAR_CLASSW, L"", TBS_HORZ | TBS_NOTICKS | WS_TABSTOP, ID_S_CONTRAST, 94, 30},
+            {L"BUTTON", L"Mirror (left and right, on screen only)  M", BS_AUTOCHECKBOX | WS_TABSTOP, ID_S_MIRROR, 134, 24},
+            {L"BUTTON", L"Flip upside down (photos too)  F", BS_AUTOCHECKBOX | WS_TABSTOP, ID_S_FLIP, 160, 24},
+            {L"BUTTON", L"Reset picture", BS_PUSHBUTTON | WS_TABSTOP, ID_S_RESET, 190, 28},
+            {L"BUTTON", L"Start in the background for OBS (Clean view, behind other windows)",
+             BS_AUTOCHECKBOX | BS_MULTILINE | WS_TABSTOP, ID_S_BACKGROUND, 236, 40},
+            {L"BUTTON", L"Add EyeToy scene to OBS", BS_PUSHBUTTON | WS_TABSTOP, ID_S_OBS, 282, 30},
+            {L"BUTTON", L"Run setup check", BS_PUSHBUTTON | WS_TABSTOP, ID_S_CHECK, 320, 30},
+            {L"STATIC", L"Photo hotkeys: Space in this app, Ctrl+Alt+P from any app (even while OBS is in front). "
+                        L"Brightness and contrast apply to the picture and to photos.", 0, 0, 362, 54},
+        };
+        for (const Ctl &c : ctls) {
+            HWND cw = CreateWindowExW(0, c.cls, c.text, WS_CHILD | WS_VISIBLE | c.style, S(14), S(c.y), S(352),
+                                      S(c.height), h, (HMENU) (INT_PTR) c.id, g_inst, nullptr);
+            SendMessageW(cw, WM_SETFONT, (WPARAM) g_font, TRUE);
+            if (c.id == ID_S_BRIGHT || c.id == ID_S_CONTRAST) {
+                SendMessageW(cw, TBM_SETRANGE, TRUE, MAKELPARAM(-100, 100));
+                SendMessageW(cw, TBM_SETPAGESIZE, 0, 10);
+            }
+        }
+        if (!g_hotkey)
+            SetDlgItemTextW(h, 0, L"Photo hotkey: Space in this app. (Ctrl+Alt+P is taken by another program.) "
+                                  L"Brightness and contrast apply to the picture and to photos.");
+        return 0;
+    }
+    case WM_HSCROLL: {
+        HWND tb = (HWND) l;
+        int v = (int) SendMessageW(tb, TBM_GETPOS, 0, 0);
+        int id = GetDlgCtrlID(tb);
+        if (id == ID_S_BRIGHT) g_set.brightness = v;
+        else if (id == ID_S_CONTRAST) g_set.contrast = v;
+        else return 0;
+        SetDlgItemTextW(h, ID_S_BRIGHT_LBL, signedText(L"Brightness", g_set.brightness).c_str());
+        SetDlgItemTextW(h, ID_S_CONTRAST_LBL, signedText(L"Contrast", g_set.contrast).c_str());
+        applySettings();
+        return 0;
+    }
+    case WM_COMMAND:
+        switch (LOWORD(w)) {
+        case ID_S_MIRROR: setMirror(IsDlgButtonChecked(h, ID_S_MIRROR) == BST_CHECKED); break;
+        case ID_S_FLIP: setFlip(IsDlgButtonChecked(h, ID_S_FLIP) == BST_CHECKED); break;
+        case ID_S_RESET:
+            g_set.brightness = g_set.contrast = 0;
+            g_set.flip = false;
+            g_mirror = g_set.mirror = false;
+            applySettings();
+            syncSettingsWindow();
+            break;
+        case ID_S_BACKGROUND:
+            g_set.background = IsDlgButtonChecked(h, ID_S_BACKGROUND) == BST_CHECKED;
+            g_set.save();
+            break;
+        case ID_S_OBS: makeObsScene(); break;
+        case ID_S_CHECK:
+            g_checkNow = true;
+            g_rescanNow = true;
+            break;
+        }
+        return 0;
+    case WM_CTLCOLORSTATIC:
+        SetBkMode((HDC) w, TRANSPARENT);
+        return (LRESULT) GetSysColorBrush(COLOR_WINDOW);
+    case WM_CLOSE:
+        ShowWindow(h, SW_HIDE);
+        return 0;
+    }
+    return DefWindowProcW(h, m, w, l);
+}
+
+void showSettings() {
+    if (!g_setWnd) return;
+    syncSettingsWindow();
+    ShowWindow(g_setWnd, SW_SHOWNORMAL);
+    SetForegroundWindow(g_setWnd);
+}
+
 LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     switch (m) {
     case WM_CREATE: {
         g_wnd = h;
-        const wchar_t *labels[6] = {L"Take photo", L"Photos folder", L"Mirror", L"Clean view", L"Set up driver", L"Log"};
-        for (int i = 0; i < 6; i++)
+        const wchar_t *labels[NUM_BTNS] = {L"Take photo", L"Photos folder", L"Mirror", L"Clean view", L"Settings",
+                                           L"Set up driver", L"Log"};
+        for (int i = 0; i < NUM_BTNS; i++)
             g_btn[i] = CreateWindowW(L"BUTTON", labels[i], WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
                                      0, 0, 10, 10, h, (HMENU) (INT_PTR) (ID_PHOTO + i), g_inst, nullptr);
         layoutButtons();
         SetTimer(h, 1, 1000, nullptr);   // refresh fps labels
+        g_hotkey = RegisterHotKey(h, HOTKEY_PHOTO, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'P') != 0;
         return 0;
     }
     case WM_SIZE:
@@ -653,7 +911,14 @@ LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         InvalidateRect(h, nullptr, FALSE);
         return 0;
     case WM_APP_STATE:
+        if (w == 1) flash(L"Camera connected again.");
         InvalidateRect(h, nullptr, FALSE);
+        return 0;
+    case WM_APP_SETUP_CHECK:
+        showSetupCheck((int) w);
+        return 0;
+    case WM_HOTKEY:
+        if (w == HOTKEY_PHOTO) takePhoto();
         return 0;
     case WM_APP_LOG:
         if (g_logWnd && IsWindowVisible(g_logWnd)) {
@@ -680,7 +945,7 @@ LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
     case WM_APP_DRIVER_DONE: {
         g_driverBusy = false;
-        EnableWindow(g_btn[4], TRUE);
+        EnableWindow(g_btn[5], TRUE);
         int code = (int) w;
         if (code == 0) {
             logA("Driver setup finished.");
@@ -705,7 +970,8 @@ LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         switch (LOWORD(w)) {
         case ID_PHOTO: takePhoto(); break;
         case ID_FOLDER: openFolder(); break;
-        case ID_MIRROR: g_mirror = !g_mirror; flash(g_mirror ? L"Mirror on" : L"Mirror off"); break;
+        case ID_MIRROR: setMirror(!g_mirror); break;
+        case ID_SETTINGS: showSettings(); break;
         case ID_CLEAN: setClean(true); break;
         case ID_DRIVER: runDriverSetup(); break;
         case ID_LOG: showLog(); break;
@@ -715,6 +981,7 @@ LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_KEYDOWN:
         if (w == VK_SPACE) takePhoto();
         else if (w == 'M') SendMessageW(h, WM_COMMAND, ID_MIRROR, 0);
+        else if (w == 'F') setFlip(!g_set.flip);
         else if (w == 'C' || w == VK_F11) setClean(!g_clean);
         else if (w == VK_ESCAPE && g_clean) setClean(false);
         return 0;
@@ -728,6 +995,7 @@ LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
     }
     case WM_DESTROY:
+        if (g_hotkey) UnregisterHotKey(h, HOTKEY_PHOTO);
         PostQuitMessage(0);
         return 0;
     }
@@ -742,8 +1010,15 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int show) {
 
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-    INITCOMMONCONTROLSEX icc = {sizeof icc, ICC_STANDARD_CLASSES};
+    INITCOMMONCONTROLSEX icc = {sizeof icc, ICC_STANDARD_CLASSES | ICC_BAR_CLASSES};
     InitCommonControlsEx(&icc);
+
+    g_set.load();
+    g_mirror = g_set.mirror;
+    buildLevels(g_set, g_levels);
+    bool startMinimized = cmdLine && wcsstr(cmdLine, L"--minimized");
+    bool startBackground = g_set.background || (cmdLine && wcsstr(cmdLine, L"--background"));
+    if (startBackground) g_clean = true;
 
     HDC sdc = GetDC(nullptr);
     g_dpi = GetDeviceCaps(sdc, LOGPIXELSX);
@@ -768,6 +1043,11 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int show) {
     lc.lpszClassName = L"EyeToyCamLog";
     RegisterClassExW(&lc);
 
+    WNDCLASSEXW sc = lc;
+    sc.lpfnWndProc = settingsProc;
+    sc.lpszClassName = L"EyeToyCamSettings";
+    RegisterClassExW(&sc);
+
     HWND wnd = CreateWindowExW(0, L"EyeToyCamWindow", L"EyeToy Cam", WS_OVERLAPPEDWINDOW,
                                CW_USEDEFAULT, CW_USEDEFAULT, S(900), S(720), nullptr, nullptr, inst, nullptr);
     g_dpi = GetDpiForWindow(wnd);
@@ -776,10 +1056,24 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int show) {
     updateTitle();
     g_logWnd = CreateWindowExW(0, L"EyeToyCamLog", L"EyeToy Cam log", WS_OVERLAPPEDWINDOW,
                                CW_USEDEFAULT, CW_USEDEFAULT, S(820), S(520), nullptr, nullptr, inst, nullptr);
-    ShowWindow(wnd, show);
+    g_setWnd = CreateWindowExW(WS_EX_TOOLWINDOW, L"EyeToyCamSettings", L"EyeToy Cam settings",
+                               WS_CAPTION | WS_SYSMENU, CW_USEDEFAULT, CW_USEDEFAULT, S(396), S(470), wnd, nullptr,
+                               inst, nullptr);
+    if (startMinimized) {
+        ShowWindow(wnd, SW_SHOWMINNOACTIVE);
+    } else if (startBackground) {
+        // OBS can't capture a minimized window, so "background" means: on screen,
+        // in Clean view, behind the other windows and without taking the focus
+        ShowWindow(wnd, SW_SHOWNOACTIVATE);
+        SetWindowPos(wnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    } else {
+        ShowWindow(wnd, show);
+    }
     UpdateWindow(wnd);
 
     logA("EyeToy Cam for Windows " APP_VERSION " (build " BUILD_NUMBER ") started.");
+    if (startBackground) logA("Started in the background for OBS (Clean view). Press Esc in the window for the buttons.");
+    if (!g_hotkey) logA("Ctrl+Alt+P is already used by another program, so the photo hotkey is Space only.");
     OSVERSIONINFOW ov = {sizeof ov};
     typedef LONG(WINAPI * RtlGetVersionFn)(OSVERSIONINFOW *);
     if (auto rgv = (RtlGetVersionFn) GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlGetVersion")) {
@@ -817,6 +1111,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int show) {
     g_events = false;
     if (g_eventThread.joinable()) g_eventThread.join();
     if (g_usb) libusb_exit(g_usb);
+    if (g_wic) g_wic->Release();
     CoUninitialize();
     return 0;
 }

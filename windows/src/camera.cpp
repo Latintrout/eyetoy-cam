@@ -51,6 +51,7 @@ std::string Camera::label() const { return sfmt("Cam %d", number_); }
 
 Camera::OpenResult Camera::open(libusb_device *dev, int wantFps) {
     auto L = [this](const std::string &s) { log_(label() + ": " + s); };
+    lastPictureTick_ = GetTickCountMs();
 
     int r = libusb_open(dev, &h_);
     if (r != 0) {
@@ -367,6 +368,8 @@ void Camera::decodeLoop() {
         }
         stShown_++;
         secFrames++;
+        lastPictureTick_ = GetTickCountMs();
+        hadPicture_ = true;
         {
             std::lock_guard<std::mutex> g(pm_);
             pixels_.swap(px);
@@ -380,6 +383,8 @@ void Camera::decodeLoop() {
     if (wic) wic->Release();
     CoUninitialize();
 }
+
+uint32_t Camera::GetTickCountMs() { return (uint32_t) GetTickCount(); }
 
 bool Camera::copyPicture(std::vector<uint8_t> &px, int &w, int &h, uint64_t &serial) {
     std::lock_guard<std::mutex> g(pm_);

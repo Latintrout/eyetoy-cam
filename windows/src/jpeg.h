@@ -22,4 +22,8 @@ std::string hex(const std::vector<uint8_t> &d, size_t max);
 bool decode(IWICImagingFactory *f, const std::vector<uint8_t> &j,
             std::vector<uint8_t> &pixels, int &w, int &h);
 
+// Encodes top-down 32-bit BGRX pixels as a JPEG (quality 0..1).
+bool encode(IWICImagingFactory *f, const std::vector<uint8_t> &pixels, int w, int h,
+            float quality, std::vector<uint8_t> &out);
+
 } // namespace jpeg

@@ -166,18 +166,18 @@ final class Ps2Ui {
     }
 
     static View segmentRow(Context c, String title, String sub, String[] opts, int sel, IntCb cb) {
+        return segmentRow(c, title, sub, opts, sel, opts.length, cb);
+    }
+
+    /** Like segmentRow, but wraps onto more lines after perLine choices. */
+    static View segmentRow(Context c, String title, String sub, String[] opts, int sel, int perLine, IntCb cb) {
         LinearLayout box = new LinearLayout(c);
         box.setOrientation(LinearLayout.VERTICAL);
         box.setPadding(0, dp(c, 8), 0, dp(c, 8));
         box.addView(text(c, title, 15, WHITE, false));
         if (sub != null) box.addView(text(c, sub, 12, DIM, false));
 
-        LinearLayout seg = new LinearLayout(c);
-        seg.setOrientation(LinearLayout.HORIZONTAL);
-        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        slp.topMargin = dp(c, 8);
-        box.addView(seg, slp);
+        LinearLayout seg = null;
 
         final TextView[] tvs = new TextView[opts.length];
         final int[] selected = {sel};
@@ -190,6 +190,15 @@ final class Ps2Ui {
         };
         for (int i = 0; i < opts.length; i++) {
             final int idx = i;
+            if (i % perLine == 0) {
+                seg = new LinearLayout(c);
+                seg.setOrientation(LinearLayout.HORIZONTAL);
+                seg.setWeightSum(perLine);
+                LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                slp.topMargin = dp(c, i == 0 ? 8 : 6);
+                box.addView(seg, slp);
+            }
             TextView t = text(c, opts[i], 13, WHITE, true);
             t.setGravity(Gravity.CENTER);
             t.setPadding(0, dp(c, 9), 0, dp(c, 9));

@@ -36,6 +36,12 @@
                 android:resource="@xml/device_filter" />
         </activity>
 
+        <activity
+            android:name=".GalleryActivity"
+            android:exported="false"
+            android:screenOrientation="portrait"
+            android:label="EyeToy Cam gallery" />
+
         <service
             android:name=".RecordService"
             android:exported="false"

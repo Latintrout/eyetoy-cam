@@ -48,22 +48,55 @@ final class Cam {
     ImageView view;
     TextView label;
 
+    /**
+     * Maker, product name and version the camera reports. Grey and black EyeToys were made by
+     * different factories, so this often tells two cameras apart even without a serial number.
+     */
+    final String model;
+    /** Set when another connected EyeToy reports the very same model, so the model can't name it. */
+    volatile boolean modelShared;
+
     Cam(int slot, UsbDevice dev) {
         this.slot = slot;
         this.dev = dev;
         this.devName = dev.getDeviceName();
-        String s = null;
-        try { s = dev.getSerialNumber(); } catch (Exception ignored) { }
-        serial = s == null ? "" : s;
+        serial = serialOf(dev);
+        model = modelOf(dev);
     }
+
+    static String serialOf(UsbDevice d) {
+        String s = null;
+        try { s = d.getSerialNumber(); } catch (Exception ignored) { }
+        return s == null ? "" : s.trim();
+    }
+
+    static String modelOf(UsbDevice d) {
+        String m = null, p = null, v = null;
+        try { m = d.getManufacturerName(); } catch (Exception ignored) { }
+        try { p = d.getProductName(); } catch (Exception ignored) { }
+        try { v = d.getVersion(); } catch (Exception ignored) { }
+        return (m == null ? "" : m.trim()) + "|" + (p == null ? "" : p.trim()) + "|" + (v == null ? "" : v.trim());
+    }
+
+    /** What identifies this camera across replugs without depending on where it's plugged: serial, else model; "" if neither works. */
+    static String stableId(String serial, String model, boolean modelShared) {
+        if (!serial.isEmpty()) return serial;
+        if (!modelShared && !model.equals("||")) return "model:" + model;
+        return "";
+    }
+
+    String stableId() { return stableId(serial, model, modelShared); }
+
+    /** The old key (before models were used), so names saved by earlier versions are still found. */
+    String slotKey() { return slot == 0 ? "default" : "cam" + number(); }
 
     /** Number shown on screen, 1 to 4. */
     int number() { return slot + 1; }
 
-    /** Key for remembering this camera's name: its serial number, or its position when it has none. */
+    /** Key for remembering this camera's name and picture position: serial, else model, else its number. */
     String key() {
-        if (!serial.isEmpty()) return serial;
-        return slot == 0 ? "default" : "cam" + number();
+        String id = stableId();
+        return id.isEmpty() ? slotKey() : id;
     }
 
     /**

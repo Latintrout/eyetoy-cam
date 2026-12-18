@@ -60,8 +60,13 @@ public class MainActivity extends Activity {
     private static final String TAG = "EyeToyCam";
     private static final String ACTION_PERMISSION = "com.latintrout.eyetoycam.USB_PERMISSION";
     private static final int SONY_VID = 0x054c;
-    private static final int[] TL_SECONDS = {1, 2, 5, 10, 30, 60};
-    private static final String[] TL_NAMES = {"1 s", "2 s", "5 s", "10 s", "30 s", "1 min"};
+    // new choices go on the end so a saved "tl_idx" keeps meaning the same interval
+    private static final int[] TL_SECONDS = {1, 2, 5, 10, 30, 60, 120, 300, 600};
+    private static final String[] TL_NAMES = {"1 s", "2 s", "5 s", "10 s", "30 s", "1 min", "2 min", "5 min", "10 min"};
+    private static final String[] TL_STOP_NAMES = {"Never", "30 min", "1 h", "2 h", "4 h", "8 h"};
+    private static final int[] TL_STOP_MIN = {0, 30, 60, 120, 240, 480};
+    /** Time-lapse "dim the screen": how long after the last touch the screen goes dark. */
+    private static final long DIM_AFTER_MS = 15_000;
     private static final int TL_OUT_FPS = 30;
     private static final int[] TIMER_S = {0, 3, 5, 10};
     private static final String[] SPLIT_NAMES = {"Off", "5 min", "10 min", "30 min"};
@@ -115,6 +120,10 @@ public class MainActivity extends Activity {
     private float lastRingCharge;
     private volatile int framesShown, framesBad;
     private volatile long lastTlMs;
+    private volatile boolean tlAutoStopping;
+    private boolean screenDimmed;
+    /** Set when a stalled main camera is restarted mid-recording, so the recording carries on. */
+    private volatile boolean resumeAfterRestart, resumeWithSound;
     private volatile boolean countingDown;
     private volatile boolean ledBlinking;
     private Thread ledThread;
@@ -198,7 +207,7 @@ public class MainActivity extends Activity {
             }
             @Override public String label(int n) {
                 Cam c = cam(n);
-                return c == null ? "" : prefs.s("label_" + c.key(), "EyeToy");
+                return c == null ? "" : camName(c);
             }
         }, this::log);
 
@@ -243,6 +252,12 @@ public class MainActivity extends Activity {
             if (n > 0) ui.post(() -> Toast.makeText(this, n == 1 ? "Rescued 1 unfinished video."
                     : "Rescued " + n + " unfinished videos.", Toast.LENGTH_LONG).show());
         });
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        if (!worker.isShutdown()) worker.execute(this::refreshLast);
     }
 
     @Override
@@ -600,7 +615,7 @@ public class MainActivity extends Activity {
         thumb.setBackground(Ps2Ui.panel(this, Ps2Ui.IDLE, Ps2Ui.EDGE, 6));
         thumb.setPadding(dp(3), dp(3), dp(3), dp(3));
         thumb.setImageBitmap(lastThumb);
-        thumb.setOnClickListener(v -> openLast());
+        thumb.setOnClickListener(v -> startActivity(new Intent(this, GalleryActivity.class)));
         row.addView(thumb, new LinearLayout.LayoutParams(dp(50), dp(50)));
 
         LinearLayout zoomCol = new LinearLayout(this);
@@ -793,53 +808,29 @@ public class MainActivity extends Activity {
                     ui.post(this::rebuildUi);
                 }));
 
-        // ---- camera name ----
-        LinearLayout nameBox = Ps2Ui.section(this, settingsList, "Camera name");
-        TextView nameHint = Ps2Ui.text(this,
-                camList().size() > 1
-                        ? "Name for the main camera (CAM " + (main == null ? 1 : main.number()) + "). Tap another picture on the Camera tab to name that one."
-                        : cameraSerial.isEmpty()
-                        ? "Used in file names and photo info. Both EyeToys look identical to the phone, so set this when you swap cameras."
-                        : "Used in file names and photo info. Remembered for this camera.",
-                12, Ps2Ui.DIM, false);
-        nameBox.addView(nameHint);
-        LinearLayout chips = new LinearLayout(this);
-        chips.setOrientation(LinearLayout.HORIZONTAL);
-        final EditText nameField = new EditText(this);
-        for (String n : new String[]{"EyeToy", "Grey", "Black"}) {
-            TextView ch = Ps2Ui.text(this, n, 13, Ps2Ui.WHITE, true);
-            ch.setGravity(Gravity.CENTER);
-            ch.setPadding(0, dp(9), 0, dp(9));
-            ch.setBackground(Ps2Ui.panel(this, Ps2Ui.IDLE, Ps2Ui.EDGE, 8));
-            ch.setOnClickListener(v -> nameField.setText(n));
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, WRAP, 1f);
-            lp.leftMargin = dp(3);
-            lp.rightMargin = dp(3);
-            chips.addView(ch, lp);
+        // ---- camera names ----
+        java.util.List<Cam> named = camList();
+        LinearLayout nameBox = Ps2Ui.section(this, settingsList, named.size() > 1 ? "Camera names" : "Camera name");
+        Cam mc = main;
+        boolean known = mc != null && !mc.stableId().isEmpty();
+        boolean allKnown = true;
+        for (Cam c : named) if (c.stableId().isEmpty()) allKnown = false;
+        nameBox.addView(Ps2Ui.text(this,
+                named.size() > 1
+                        ? "Shown on each picture and used in file names and photo info. "
+                        + (allKnown ? "Each name and picture position stays with its camera after unplugging."
+                        : "Some cameras look identical to the phone, so their names go with the number: plug them in the same order each time.")
+                        : mc == null
+                        ? "Used in file names and photo info. Connect a camera to name it."
+                        : known
+                        ? "Used in file names and photo info. Remembered for this camera, even after unplugging."
+                        : "Used in file names and photo info. This EyeToy doesn't tell the phone who it is, so set this when you swap cameras.",
+                12, Ps2Ui.DIM, false));
+        if (named.size() > 1) {
+            for (Cam c : named) addNameEditor(nameBox, c, "CAM " + c.number() + (c == mc ? " \u00B7 MAIN" : ""));
+        } else {
+            addNameEditor(nameBox, mc, null);
         }
-        LinearLayout.LayoutParams chl = new LinearLayout.LayoutParams(MATCH, WRAP);
-        chl.topMargin = dp(8);
-        nameBox.addView(chips, chl);
-        nameField.setText(currentLabel());
-        nameField.setSingleLine(true);
-        nameField.setTextColor(Ps2Ui.WHITE);
-        nameField.setHintTextColor(Ps2Ui.DIM);
-        nameField.setHint("Custom name");
-        nameField.setTextSize(15);
-        nameField.setBackground(Ps2Ui.panel(this, Ps2Ui.IDLE, Ps2Ui.EDGE, 8));
-        nameField.setPadding(dp(12), dp(10), dp(12), dp(10));
-        nameField.addTextChangedListener(new TextWatcher() {
-            @Override public void beforeTextChanged(CharSequence s, int a, int b, int c) { }
-            @Override public void onTextChanged(CharSequence s, int a, int b, int c) { }
-            @Override public void afterTextChanged(Editable s) {
-                String t = s.toString().trim();
-                if (t.length() > 20) t = t.substring(0, 20);
-                prefs.putS("label_" + cameraKey, t.isEmpty() ? "EyeToy" : t);
-            }
-        });
-        LinearLayout.LayoutParams nfl = new LinearLayout.LayoutParams(MATCH, WRAP);
-        nfl.topMargin = dp(8);
-        nameBox.addView(nameField, nfl);
 
         // ---- several cameras ----
         LinearLayout multi = Ps2Ui.section(this, settingsList, "Cameras");
@@ -938,19 +929,28 @@ public class MainActivity extends Activity {
         LinearLayout tl = Ps2Ui.section(this, settingsList, "Time-lapse");
         final TextView tlInfo = Ps2Ui.text(this, "", 12, Ps2Ui.DIM, false);
         final Runnable updateTl = () -> {
-            int s = TL_SECONDS[prefs.i("tl_idx", 2)];
+            int s = TL_SECONDS[tlIdx()];
             double perHour = 3600.0 / s / TL_OUT_FPS;
             tlInfo.setText(String.format(Locale.US,
                     "One picture every %s. An hour of recording becomes about %s of video at %d fps.",
-                    TL_NAMES[prefs.i("tl_idx", 2)], perHour < 90 ? String.format(Locale.US, "%.0f seconds", perHour)
+                    TL_NAMES[tlIdx()], perHour < 90 ? String.format(Locale.US, "%.0f seconds", perHour)
                             : String.format(Locale.US, "%.1f minutes", perHour / 60), TL_OUT_FPS));
         };
-        tl.addView(Ps2Ui.segmentRow(this, "Picture every", null, TL_NAMES, prefs.i("tl_idx", 2), i -> {
+        tl.addView(Ps2Ui.segmentRow(this, "Picture every", null, TL_NAMES, tlIdx(), 5, i -> {
             prefs.putI("tl_idx", i);
             updateTl.run();
         }));
         updateTl.run();
         tl.addView(tlInfo);
+        tl.addView(Ps2Ui.segmentRow(this, "Stop by itself after", "Handy for overnight time-lapses.",
+                TL_STOP_NAMES, tlStopIdx(), i -> prefs.putI("tl_stop_idx", i)));
+        tl.addView(Ps2Ui.toggleRow(this, "Dim the screen while it runs",
+                "Saves battery on long time-lapses. The screen goes dark " + (DIM_AFTER_MS / 1000)
+                        + " seconds after you last touch it; touch it to see the picture again.",
+                prefs.b("tl_dim", false), on -> {
+                    prefs.putB("tl_dim", on);
+                    updateDim();
+                }));
 
         // ---- info ----
         LinearLayout info = Ps2Ui.section(this, settingsList, "Camera info");
@@ -976,6 +976,56 @@ public class MainActivity extends Activity {
         LinearLayout.LayoutParams cl = new LinearLayout.LayoutParams(MATCH, WRAP);
         cl.topMargin = dp(10);
         info.addView(chk, cl);
+    }
+
+    /** Name chips plus a text box for one camera (or, with none connected, for the last one used). */
+    private void addNameEditor(LinearLayout box, final Cam cam, String heading) {
+        if (heading != null) {
+            TextView h = Ps2Ui.text(this, heading, 12, Ps2Ui.WHITE, true);
+            h.setLetterSpacing(0.1f);
+            LinearLayout.LayoutParams hl = new LinearLayout.LayoutParams(WRAP, WRAP);
+            hl.topMargin = dp(12);
+            box.addView(h, hl);
+        }
+        final String key = cam != null ? cam.key() : cameraKey;
+        LinearLayout chips = new LinearLayout(this);
+        chips.setOrientation(LinearLayout.HORIZONTAL);
+        final EditText nameField = new EditText(this);
+        for (String n : new String[]{"EyeToy", "Grey", "Black"}) {
+            TextView ch = Ps2Ui.text(this, n, 13, Ps2Ui.WHITE, true);
+            ch.setGravity(Gravity.CENTER);
+            ch.setPadding(0, dp(9), 0, dp(9));
+            ch.setBackground(Ps2Ui.panel(this, Ps2Ui.IDLE, Ps2Ui.EDGE, 8));
+            ch.setOnClickListener(v -> nameField.setText(n));
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, WRAP, 1f);
+            lp.leftMargin = dp(3);
+            lp.rightMargin = dp(3);
+            chips.addView(ch, lp);
+        }
+        LinearLayout.LayoutParams chl = new LinearLayout.LayoutParams(MATCH, WRAP);
+        chl.topMargin = dp(8);
+        box.addView(chips, chl);
+        nameField.setText(cam != null ? camName(cam) : prefs.s("label_" + key, "EyeToy"));
+        nameField.setSingleLine(true);
+        nameField.setTextColor(Ps2Ui.WHITE);
+        nameField.setHintTextColor(Ps2Ui.DIM);
+        nameField.setHint("Custom name");
+        nameField.setTextSize(15);
+        nameField.setBackground(Ps2Ui.panel(this, Ps2Ui.IDLE, Ps2Ui.EDGE, 8));
+        nameField.setPadding(dp(12), dp(10), dp(12), dp(10));
+        nameField.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int a, int b, int c) { }
+            @Override public void onTextChanged(CharSequence s, int a, int b, int c) { }
+            @Override public void afterTextChanged(Editable s) {
+                String t = s.toString().trim();
+                if (t.length() > 20) t = t.substring(0, 20);
+                prefs.putS("label_" + key, t.isEmpty() ? "EyeToy" : t);
+                if (cam != null && cam.label != null) cam.label.setText(tileText(cam, cam == main));
+            }
+        });
+        LinearLayout.LayoutParams nfl = new LinearLayout.LayoutParams(MATCH, WRAP);
+        nfl.topMargin = dp(8);
+        box.addView(nameField, nfl);
     }
 
     private View buildBrightnessRow() {
@@ -1053,7 +1103,7 @@ public class MainActivity extends Activity {
                 sb.append("\nCameras running: ").append(list.size()).append("\n");
                 for (Cam c : list) {
                     sb.append(String.format(Locale.US, "Cam %d%s: %s, %d bytes/packet, %d fps set%s\n", c.number(),
-                            c == m ? " (main)" : "", prefs.s("label_" + c.key(), "EyeToy"), c.psize, c.fps,
+                            c == m ? " (main)" : "", camName(c), c.psize, c.fps,
                             c.serial.isEmpty() ? "" : ", ID " + c.serial));
                 }
             }
@@ -1220,7 +1270,7 @@ public class MainActivity extends Activity {
             c.view = v;
             c.label = lb;
             if (free && grid.window(c.number()) == null) {
-                float[] w = loadWindow(c.number());
+                float[] w = loadWindow(c);
                 if (w != null) grid.setWindow(c.number(), w);
             }
             if (c.number() == grid.solo()) soloLeft = true;
@@ -1290,11 +1340,18 @@ public class MainActivity extends Activity {
 
     private void saveWindow(int camNumber) {
         float[] p = grid.window(camNumber);
-        if (p != null) prefs.putS("win_" + camNumber, String.format(Locale.US, "%.4f,%.4f,%.4f", p[0], p[1], p[2]));
+        if (p == null) return;
+        String v = String.format(Locale.US, "%.4f,%.4f,%.4f", p[0], p[1], p[2]);
+        prefs.putS("win_" + camNumber, v);
+        Cam c = camByNumber(camNumber);
+        if (c != null && !c.stableId().isEmpty()) prefs.putS("win_" + c.stableId(), v);   // follows the camera
     }
 
-    private float[] loadWindow(int camNumber) {
-        String[] f = prefs.s("win_" + camNumber, "").split(",");
+    private float[] loadWindow(Cam c) {
+        String id = c.stableId();
+        String s = id.isEmpty() ? "" : prefs.s("win_" + id, "");
+        if (s.isEmpty()) s = prefs.s("win_" + c.number(), "");
+        String[] f = s.split(",");
         if (f.length != 3) return null;
         try {
             return new float[]{Float.parseFloat(f[0]), Float.parseFloat(f[1]), Float.parseFloat(f[2])};
@@ -1304,7 +1361,9 @@ public class MainActivity extends Activity {
     }
 
     private String tileText(Cam c, boolean isMain) {
-        return "CAM " + c.number() + (isMain ? " \u25CF MAIN" : "") + (c.live ? " \u00B7 " + c.liveFps + " FPS" : "");
+        String n = camName(c);
+        return "CAM " + c.number() + ("EyeToy".equals(n) ? "" : " \u00B7 " + n.toUpperCase(Locale.US))
+                + (isMain ? " \u25CF MAIN" : "") + (c.live ? " \u00B7 " + c.liveFps + " FPS" : "");
     }
 
     private Cam camByNumber(int number) {
@@ -1395,6 +1454,7 @@ public class MainActivity extends Activity {
         ui.removeCallbacks(micTick);
         micMeter.setVisibility(View.GONE);
         if (recording) micTick.run();
+        updateDim();
     }
 
     /** Moves the mic level meter while a recording with sound runs. */
@@ -1625,6 +1685,41 @@ public class MainActivity extends Activity {
         });
     }
 
+    /** The number this camera had last time, if it can be recognised and that number is free. Else -1. */
+    private int rememberedSlot(UsbDevice d) {
+        String model = Cam.modelOf(d);
+        String id = Cam.stableId(Cam.serialOf(d), model, prefs.b("model_shared_" + model, false)
+                || otherCamHasModel(null, model));
+        if (id.isEmpty()) return -1;
+        int s = prefs.i("slot_" + id, -1);
+        if (s < 0 || s >= cams.length) return -1;
+        synchronized (cams) { return cams[s] == null ? s : -1; }
+    }
+
+    private boolean otherCamHasModel(Cam self, String model) {
+        for (Cam o : camList()) if (o != self && o.serial.isEmpty() && o.model.equals(model)) return true;
+        return false;
+    }
+
+    /**
+     * Two serial-less EyeToys reporting the same model can't be told apart, so from then on
+     * cameras of that model are named by number (plug them in the same order each time).
+     */
+    private void noteModels(Cam c) {
+        if (!c.serial.isEmpty()) return;
+        boolean shared = prefs.b("model_shared_" + c.model, false);
+        if (!shared && otherCamHasModel(c, c.model)) {
+            shared = true;
+            prefs.putB("model_shared_" + c.model, true);
+            log("Two cameras report the same model, so they're told apart by number (CAM 1, CAM 2). "
+                    + "Plug them in the same order each time to keep their names.");
+            for (Cam o : camList()) if (o.serial.isEmpty() && o.model.equals(c.model)) o.modelShared = true;
+        }
+        c.modelShared = shared;
+        Cam m = main;
+        if (m != null) cameraKey = m.key();
+    }
+
     private int freeSlot() {
         synchronized (cams) {
             for (int i = 0; i < cams.length; i++) if (cams[i] == null) return i;
@@ -1636,7 +1731,8 @@ public class MainActivity extends Activity {
     private void openAndStart(UsbDevice d) {
         try {
             if (findCam(d.getDeviceName()) != null) return;
-            int slot = freeSlot();
+            int slot = rememberedSlot(d);
+            if (slot < 0) slot = freeSlot();
             if (slot < 0) {
                 log("This app shows up to " + IsoStream.MAX_SLOTS + " cameras at once; this one is left off.");
                 return;
@@ -1646,6 +1742,7 @@ public class MainActivity extends Activity {
             EyeToyDriver.Logger clog = slot == 0 && camList().isEmpty() ? this::log : m -> log("Cam " + n + ": " + m);
             clog.log("Opening camera...");
             clog.log("Camera ID: " + (c.serial.isEmpty() ? "(none given)" : c.serial)
+                    + " · model " + c.model.replace('|', '/')
                     + " · " + d.getManufacturerName() + " / " + d.getProductName() + " · USB " + c.devName);
             int want = camFps();
             boolean ok = false;
@@ -1660,6 +1757,8 @@ public class MainActivity extends Activity {
                 return;
             }
             synchronized (cams) { cams[slot] = c; }
+            noteModels(c);
+            if (!c.stableId().isEmpty()) prefs.putI("slot_" + c.stableId(), slot);
             if (main == null) {
                 startedFps = want;
                 setMain(c);
@@ -1718,6 +1817,13 @@ public class MainActivity extends Activity {
                     if (!c.live) {
                         c.live = true;
                         if (restarts.remove(c.devName) != null) log(tag + "Picture is back.");
+                        if (resumeAfterRestart && c == main) {
+                            resumeAfterRestart = false;
+                            final boolean snd = resumeWithSound;
+                            log("Carrying on with the " + (Prefs.MODE_TIMELAPSE.equals(mode) ? "time-lapse" : "recording")
+                                    + " in a new file.");
+                            worker.execute(() -> startRecording(snd));
+                        }
                         log((camList().size() > 1 ? tag : "") + "First picture received! " + bmp.getWidth() + "x" + bmp.getHeight()
                                 + (used != f ? " (needed Huffman tables added)" : ""));
                         ui.post(() -> {
@@ -1731,7 +1837,7 @@ public class MainActivity extends Activity {
                         if (rec != null && rec.isRunning()) {
                             boolean due = true;
                             if (rec.isTimelapse()) {
-                                long every = TL_SECONDS[prefs.i("tl_idx", 2)] * 1000L;
+                                long every = TL_SECONDS[tlIdx()] * 1000L;
                                 due = now - lastTlMs >= every;
                                 if (due) lastTlMs = now;
                             }
@@ -1746,7 +1852,7 @@ public class MainActivity extends Activity {
                         Recorder sr = sideRecs[c.slot];
                         if (sr != null && sr.isRunning()) {
                             if (!sr.isTimelapse()) sr.drawFrame(bmp);
-                            else if (now - c.lastTlMs >= TL_SECONDS[prefs.i("tl_idx", 2)] * 1000L) {
+                            else if (now - c.lastTlMs >= TL_SECONDS[tlIdx()] * 1000L) {
                                 c.lastTlMs = now;
                                 sr.drawFrame(bmp);
                             }
@@ -1805,16 +1911,24 @@ public class MainActivity extends Activity {
         final UsbDevice d = c.dev;
         final String name = c.devName;
         worker.execute(() -> {
+            if (c == main && isRecording()) {
+                // the recording so far is saved by stopCam; a new file starts once the picture is back
+                resumeAfterRestart = true;
+                resumeWithSound = mic != null;
+            }
             stopCam(c);
             int n = restarts.merge(name, 1, Integer::sum);
             if (n > MAX_RESTARTS) {
                 restarts.remove(name);
+                if (resumeAfterRestart) log("The recording was saved but couldn't carry on.");
+                resumeAfterRestart = false;
                 log("Gave up restarting the camera after " + MAX_RESTARTS + " tries. Unplug it and plug it back in.");
                 return;
             }
             ui.postDelayed(() -> {
                 if (isFinishing() || isDestroyed()) return;
                 worker.execute(() -> {
+                    if (!usb.getDeviceList().containsKey(name)) resumeAfterRestart = false;   // unplugged: don't surprise later
                     if (findCam(name) != null || !usb.getDeviceList().containsKey(name) || !usb.hasPermission(d)) return;
                     if (!pending.add(name)) return;
                     log("Restarting the camera (try " + n + " of " + MAX_RESTARTS + ")...");
@@ -1824,13 +1938,66 @@ public class MainActivity extends Activity {
         });
     }
 
+    private int tlIdx() {
+        return Math.max(0, Math.min(TL_SECONDS.length - 1, prefs.i("tl_idx", 2)));
+    }
+
+    private int tlStopIdx() {
+        return Math.max(0, Math.min(TL_STOP_MIN.length - 1, prefs.i("tl_stop_idx", 0)));
+    }
+
+    // ------------------------------------------------------------------ time-lapse screen dimming
+
+    private final Runnable dimNow = () -> setScreenDim(true);
+
+    /** Dims the screen a while after the last touch, but only during a time-lapse with "Dim the screen" on. UI thread. */
+    private void updateDim() {
+        ui.removeCallbacks(dimNow);
+        Recorder r = recorder;
+        boolean want = prefs.b("tl_dim", false) && r != null && r.isRunning() && r.isTimelapse();
+        if (!want) setScreenDim(false);
+        else ui.postDelayed(dimNow, DIM_AFTER_MS);
+    }
+
+    private void setScreenDim(boolean dim) {
+        if (dim == screenDimmed) return;
+        screenDimmed = dim;
+        WindowManager.LayoutParams lp = getWindow().getAttributes();
+        lp.screenBrightness = dim ? 0.01f : WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE;
+        getWindow().setAttributes(lp);
+    }
+
+    @Override
+    public boolean dispatchTouchEvent(android.view.MotionEvent ev) {
+        if (screenDimmed || ev.getActionMasked() == android.view.MotionEvent.ACTION_DOWN) {
+            boolean wasDim = screenDimmed;
+            updateDim();
+            if (wasDim) {
+                setScreenDim(false);
+                return true;   // the first touch only wakes the screen, it doesn't press anything
+            }
+        }
+        return super.dispatchTouchEvent(ev);
+    }
+
     private void statusTick(int fps, long[] s) {
         final Recorder rec = recorder;
         String recText = null;
         if (rec != null && rec.isRunning()) {
             if (rec.isTimelapse()) {
                 long n = rec.framesDrawn();
+                long every = TL_SECONDS[tlIdx()] * 1000L;
+                long next = Math.max(0, every - (System.currentTimeMillis() - lastTlMs)) / 1000;
                 recText = String.format(Locale.US, "TIME-LAPSE · %d frames · %.1f s", n, n / (double) TL_OUT_FPS);
+                if (every >= 30_000) recText += String.format(Locale.US, " · next %d:%02d", next / 60, next % 60);
+                int stopMin = TL_STOP_MIN[tlStopIdx()];
+                if (stopMin > 0 && !tlAutoStopping && rec.elapsedMs() >= stopMin * 60_000L) {
+                    tlAutoStopping = true;
+                    log("Time-lapse reached its " + TL_STOP_NAMES[tlStopIdx()] + " limit, so it's being saved.");
+                    worker.execute(() -> {
+                        try { stopRecording(); } finally { tlAutoStopping = false; }
+                    });
+                }
             } else {
                 long sec = rec.elapsedMs() / 1000;
                 recText = String.format(Locale.US, "%s%d:%02d", recPart > 1 ? "PART " + recPart + " \u00B7 " : "",
@@ -1973,7 +2140,8 @@ public class MainActivity extends Activity {
     // ------------------------------------------------------------------ photos
 
     private String currentLabel() {
-        return prefs.s("label_" + cameraKey, "EyeToy");
+        Cam m = main;
+        return m != null ? camName(m) : prefs.s("label_" + cameraKey, "EyeToy");
     }
 
     private static String stamp() {
@@ -2009,8 +2177,8 @@ public class MainActivity extends Activity {
         for (int i = 0; i < shot.size(); i++) {
             Cam c = shot.get(i);
             try {
-                savePhoto(jpgs.get(i), prefs.s("label_" + c.key(), "EyeToy"), c.sensorName,
-                        Metadata.baseName(prefs.s("label_" + c.key(), "EyeToy"), when) + (multi ? "_cam" + c.number() : ""),
+                savePhoto(jpgs.get(i), camName(c), c.sensorName,
+                        Metadata.baseName(camName(c), when) + (multi ? "_cam" + c.number() : ""),
                         c == m);
                 saved++;
             } catch (Exception e) {
@@ -2146,7 +2314,14 @@ public class MainActivity extends Activity {
     }
 
     private String labelOf(Cam c) {
-        return prefs.s("label_" + c.key(), "EyeToy");
+        return camName(c);
+    }
+
+    /** The camera's name: saved under its key, else under its number (how older versions saved it), else "EyeToy". */
+    private String camName(Cam c) {
+        String n = prefs.s("label_" + c.key(), "");
+        if (n.isEmpty()) n = prefs.s("label_" + c.slotKey(), "");
+        return n.isEmpty() ? "EyeToy" : n;
     }
 
     /**
@@ -2336,19 +2511,21 @@ public class MainActivity extends Activity {
         });
     }
 
-    private void openLast() {
+    /** After the gallery (or another app) deleted the newest file, show the newest one left. Worker thread. */
+    private void refreshLast() {
         Uri u = lastUri;
-        if (u == null || lastThumb == null) {
-            Toast.makeText(this, "Nothing saved yet.", Toast.LENGTH_SHORT).show();
-            return;
-        }
-        Intent i = new Intent(Intent.ACTION_VIEW)
-                .setDataAndType(u, lastIsVideo ? "video/mp4" : "image/jpeg")
-                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
-        try {
-            startActivity(i);
-        } catch (Exception e) {
-            Toast.makeText(this, "No app found to open it.", Toast.LENGTH_SHORT).show();
+        java.util.List<GalleryActivity.Item> items = GalleryActivity.query(getContentResolver());
+        GalleryActivity.Item newest = items.isEmpty() ? null : items.get(0);
+        if (newest == null) {
+            if (u == null) return;
+            lastUri = null;
+            prefs.putS("last_uri", "");
+            ui.post(() -> {
+                lastThumb = null;
+                if (thumb != null) thumb.setImageBitmap(null);
+            });
+        } else if (u == null || !newest.uri.equals(u)) {
+            setLast(newest.uri, newest.video);
         }
     }
 
@@ -2458,6 +2635,11 @@ public class MainActivity extends Activity {
         String title, msg;
         boolean usbHost = getPackageManager().hasSystemFeature(PackageManager.FEATURE_USB_HOST);
         java.util.List<UsbDevice> found = findEyeToys(false);
+        if (firstRun && !streaming && (!pending.isEmpty() || permAsking || !camList().isEmpty())) {
+            // the camera is already being connected (it was plugged in when the app opened): don't interrupt
+            log("Setup check skipped: the camera is connecting.");
+            return;
+        }
         if (streaming) {
             log("Setup check: camera working.");
             if (!firstRun) Toast.makeText(this, "Setup check passed: the EyeToy is working.", Toast.LENGTH_SHORT).show();
